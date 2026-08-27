@@ -35,9 +35,39 @@ From a terminal with PlatformIO available:
 
 ```powershell
 pio run
-pio run --target upload
+pio run -e adafruit_qtpy_esp32s3_n4r2 --target upload
 pio device monitor --baud 115200
 ```
+
+### Wireless firmware uploads (OTA)
+
+The board must receive the OTA-enabled firmware by USB once. After that:
+
+1. Keep the mouse powered and connect the computer to `MagicMouse-DPI` using
+   the Wi-Fi password `magicmouse`.
+2. Run:
+
+   ```powershell
+   pio run -e ota --target upload
+   ```
+
+The uploader connects directly to `192.168.4.1` and uses the OTA password
+`magicmouse-update`. To change it, update both `--auth` in `platformio.ini`
+and the `OTA_PASSWORD` build definition described in `src/OtaUpdate.cpp`.
+
+On Windows, remain connected to `MagicMouse-DPI` even though it has no
+internet. The ESP32 connects back to the computer on TCP port 3233 during an
+upload, so Windows Firewall must allow inbound TCP 3233 on that network. The
+fixed port is configured by `--host_port=3233` in `platformio.ini`.
+
+OTA uses the board's two 1408 KB application slots. A new image is written to
+the inactive slot and selected only after a complete, valid upload. If Wi-Fi
+drops, the password is wrong, or the upload is cancelled, reset the mouse and
+retry; the previous firmware is not overwritten. Do not remove power during
+the final verification/restart, and keep USB available as the recovery method.
+
+The compiled firmware must remain below the 1408 KB per-slot limit. PlatformIO
+checks this at build time and refuses an oversized image before uploading.
 
 Do not touch the mouse during the short capacitive-pad calibration at startup.
 
@@ -88,4 +118,6 @@ for more responsive scrolling.
 - `src/main.cpp`: touch sensing, click detection, and scrolling
 - `src/DpiWebControl.cpp`: Wi-Fi access point, web UI, and DPI pulses
 - `include/DpiWebControl.h`: DPI web-control interface
+- `src/OtaUpdate.cpp`: password-protected wireless firmware updates
+- `include/OtaUpdate.h`: OTA interface
 - `platformio.ini`: board and build configuration

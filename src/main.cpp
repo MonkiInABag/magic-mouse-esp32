@@ -1,10 +1,11 @@
 #include <Arduino.h>
 #include "DpiWebControl.h"
+#include "OtaUpdate.h"
 
 const int SCROLL_A = 12;
 const int SCROLL_B = 13;
 const int LEFT_CLICK_OUT = 17;
-const int RIGHT_CLICK_OUT = 18;
+const int RIGHT_CLICK_OUT = 1;
 
 const int CLICK_BUTTON = 39;
 
@@ -22,30 +23,24 @@ const int RIGHT_CLICK_RATIO = 125;
 const int ENCODER_DELAY_MS = 8;
 const unsigned long BUTTON_DEBOUNCE_MS = 25;
 
-const float SCROLL_FILTER_ALPHA = 0.45f;
-const float SCROLL_STEP_DISTANCE = 0.45f;
-const float SCROLL_START_DISTANCE = 0.18f;
-const float SCROLL_IDLE_ANCHOR_ALPHA = 0.06f;
-const int SCROLL_NOISE_FLOOR = 100;
-const int SCROLL_SIDE_THRESHOLD = 400;
-const unsigned long SCROLL_RELEASE_MS = 180;
-const unsigned long SCROLL_REARM_MS = 160;
+// Relative-change scrolling. A real swipe transfers contact: at least one
+// pad loses signal while another pad gains signal. A lift is loss-only and
+// touching back down is gain-only, so neither can produce a scroll step.
+const int SCROLL_DELTA_NOISE = 25;
+const int SCROLL_TRANSFER_MIN = 60;
+const float SCROLL_MIN_ROW_DISTANCE = 0.12f;
+const float SCROLL_STEP_DISTANCE = 0.75f;
+const unsigned long SCROLL_GESTURE_TIMEOUT_MS = 140;
 
 const bool PRINT_PAD_VALUES = false;
 const unsigned long PRINT_INTERVAL_MS = 150;
 
 bool scrollTracking = false;
 int scrollSide = 0;
-float filteredScrollPosition = 0.0f;
-float previousScrollPosition = 0.0f;
 float scrollMovement = 0.0f;
 int scrollDirection = 0;
-float leftScrollAnchor = 0.0f;
-float rightScrollAnchor = 0.0f;
-bool leftAnchorValid = false;
-bool rightAnchorValid = false;
-unsigned long lastScrollMotionAt = 0;
-unsigned long scrollRearmAt = 0;
+unsigned long lastScrollTransferAt = 0;
+bool previousTouchValid = false;
 int activeClick = 0;
 
 struct TouchReading
@@ -53,6 +48,8 @@ struct TouchReading
     int left[5];
     int right[5];
 };
+
+TouchReading previousTouchReading;
 
 // The mouse PCB is approximately 1.5 V. These outputs only pull
 // a line low or release it; they never drive 3.3 V into the PCB.
@@ -179,33 +176,60 @@ void printTouchPads(const TouchReading &reading)
     Serial.println();
 }
 
-bool getSideScrollPosition(const TouchReading &reading,
+bool getSideMotionTransfer(const TouchReading &reading,
                            int side,
-                           float &position,
-                           int &peakStrength)
+                           float &movement,
+                           int &transferScore)
 {
-    long weightedTotal = 0;
-    long totalStrength = 0;
-    peakStrength = 0;
+    long gainTotal = 0;
+    long lossTotal = 0;
+    long gainMoment = 0;
+    long lossMoment = 0;
 
     for (int i = 0; i < 5; i++)
     {
-        int strength = (side == 1) ? reading.left[i] : reading.right[i];
-        if (strength > peakStrength)
-            peakStrength = strength;
+        int current = (side == 1) ? reading.left[i] : reading.right[i];
+        int previous = (side == 1)
+            ? previousTouchReading.left[i]
+            : previousTouchReading.right[i];
+        int delta = current - previous;
 
-        int usefulStrength = strength - SCROLL_NOISE_FLOOR;
-        if (usefulStrength < 0)
-            usefulStrength = 0;
-
-        weightedTotal += (long)usefulStrength * (i + 1);
-        totalStrength += usefulStrength;
+        if (delta > SCROLL_DELTA_NOISE)
+        {
+            int gain = delta - SCROLL_DELTA_NOISE;
+            gainTotal += gain;
+            gainMoment += (long)gain * i;
+        }
+        else if (delta < -SCROLL_DELTA_NOISE)
+        {
+            int loss = -delta - SCROLL_DELTA_NOISE;
+            lossTotal += loss;
+            lossMoment += (long)loss * i;
+        }
     }
 
-    if (peakStrength < SCROLL_SIDE_THRESHOLD || totalStrength == 0)
+    // Movement requires both a meaningful gain and a meaningful loss.
+    // A finger lifting has only losses; touching down has only gains.
+    if (gainTotal < SCROLL_TRANSFER_MIN ||
+        lossTotal < SCROLL_TRANSFER_MIN)
+    {
+        movement = 0.0f;
+        transferScore = 0;
         return false;
+    }
 
-    position = (float)weightedTotal / (float)totalStrength;
+    float gainPosition = (float)gainMoment / (float)gainTotal;
+    float lossPosition = (float)lossMoment / (float)lossTotal;
+    movement = gainPosition - lossPosition;
+
+    if (fabsf(movement) < SCROLL_MIN_ROW_DISTANCE)
+    {
+        transferScore = 0;
+        return false;
+    }
+
+    transferScore =
+        (int)(min(gainTotal, lossTotal) * fabsf(movement));
     return true;
 }
 
@@ -247,6 +271,7 @@ void setup()
     pinMode(CLICK_BUTTON, INPUT_PULLUP);
 
     beginDpiWebControl();
+    beginOtaUpdate();
 
     Serial.println();
     Serial.println("========================================");
@@ -261,167 +286,99 @@ void setup()
 void loop()
 {
     handleDpiWebControl();
+    handleOtaUpdate();
 
     TouchReading reading;
     readTouchPads(reading);
     printTouchPads(reading);
 
-    float leftPosition = 0.0f;
-    float rightPosition = 0.0f;
-    int leftPeak = 0;
-    int rightPeak = 0;
-
-    bool leftTouched = getSideScrollPosition(
-        reading, 1, leftPosition, leftPeak);
-    bool rightTouched = getSideScrollPosition(
-        reading, 2, rightPosition, rightPeak);
-
     unsigned long scrollNow = millis();
 
-    if (!scrollTracking)
+    if (!previousTouchValid)
     {
-        if (leftTouched && !leftAnchorValid)
-        {
-            leftScrollAnchor = leftPosition;
-            leftAnchorValid = true;
-        }
-        else if (!leftTouched)
-        {
-            leftAnchorValid = false;
-        }
-
-        if (rightTouched && !rightAnchorValid)
-        {
-            rightScrollAnchor = rightPosition;
-            rightAnchorValid = true;
-        }
-        else if (!rightTouched)
-        {
-            rightAnchorValid = false;
-        }
-
-        float leftDistance = leftAnchorValid
-            ? fabsf(leftPosition - leftScrollAnchor) : 0.0f;
-        float rightDistance = rightAnchorValid
-            ? fabsf(rightPosition - rightScrollAnchor) : 0.0f;
-
-        if (scrollNow >= scrollRearmAt &&
-            (leftDistance >= SCROLL_START_DISTANCE ||
-             rightDistance >= SCROLL_START_DISTANCE))
-        {
-            float startingMovement = 0.0f;
-
-            if (rightDistance > leftDistance)
-            {
-                scrollSide = 2;
-                filteredScrollPosition = rightPosition;
-                startingMovement = rightPosition - rightScrollAnchor;
-                Serial.println("Scroll gesture: RIGHT");
-            }
-            else
-            {
-                scrollSide = 1;
-                filteredScrollPosition = leftPosition;
-                startingMovement = leftPosition - leftScrollAnchor;
-                Serial.println("Scroll gesture: LEFT");
-            }
-
-            previousScrollPosition = filteredScrollPosition;
-            scrollMovement = startingMovement;
-            scrollDirection = (startingMovement > 0.0f) ? 1 : -1;
-            scrollTracking = true;
-            lastScrollMotionAt = scrollNow;
-        }
-        else
-        {
-            if (leftAnchorValid)
-                leftScrollAnchor +=
-                    (leftPosition - leftScrollAnchor) *
-                    SCROLL_IDLE_ANCHOR_ALPHA;
-
-            if (rightAnchorValid)
-                rightScrollAnchor +=
-                    (rightPosition - rightScrollAnchor) *
-                    SCROLL_IDLE_ANCHOR_ALPHA;
-        }
+        previousTouchReading = reading;
+        previousTouchValid = true;
     }
     else
     {
-        bool activeSideTouched = false;
-        float activePosition = filteredScrollPosition;
+        float leftMovement = 0.0f;
+        float rightMovement = 0.0f;
+        int leftScore = 0;
+        int rightScore = 0;
 
-        if (scrollSide == 1 && leftTouched)
+        bool leftTransfer = getSideMotionTransfer(
+            reading, 1, leftMovement, leftScore);
+        bool rightTransfer = getSideMotionTransfer(
+            reading, 2, rightMovement, rightScore);
+
+        if (!scrollTracking)
         {
-            activeSideTouched = true;
-            activePosition = leftPosition;
-        }
-        else if (scrollSide == 2 && rightTouched)
-        {
-            activeSideTouched = true;
-            activePosition = rightPosition;
-        }
-
-        if (activeSideTouched)
-        {
-            filteredScrollPosition +=
-                (activePosition - filteredScrollPosition) *
-                SCROLL_FILTER_ALPHA;
-
-            float movement =
-                filteredScrollPosition - previousScrollPosition;
-            previousScrollPosition = filteredScrollPosition;
-
-            if (fabsf(movement) > 0.015f)
+            if (leftTransfer || rightTransfer)
             {
-                int movementDirection = (movement > 0.0f) ? 1 : -1;
+                float startingMovement;
 
-                if (scrollDirection == 0 ||
-                    movementDirection == scrollDirection)
+                if (rightTransfer &&
+                    (!leftTransfer || rightScore > leftScore))
                 {
-                    scrollMovement += movement;
-                    lastScrollMotionAt = scrollNow;
+                    scrollSide = 2;
+                    startingMovement = rightMovement;
+                }
+                else
+                {
+                    scrollSide = 1;
+                    startingMovement = leftMovement;
+                }
+
+                scrollDirection = (startingMovement > 0.0f) ? 1 : -1;
+                scrollMovement = startingMovement;
+                scrollTracking = true;
+                lastScrollTransferAt = scrollNow;
+            }
+        }
+        else
+        {
+            bool activeTransfer =
+                (scrollSide == 1) ? leftTransfer : rightTransfer;
+            float activeMovement =
+                (scrollSide == 1) ? leftMovement : rightMovement;
+
+            if (activeTransfer)
+            {
+                int movementDirection =
+                    (activeMovement > 0.0f) ? 1 : -1;
+
+                if (movementDirection == scrollDirection)
+                {
+                    scrollMovement += activeMovement;
+                    lastScrollTransferAt = scrollNow;
                 }
             }
 
-            while (scrollMovement >= SCROLL_STEP_DISTANCE)
+            if (scrollNow - lastScrollTransferAt >=
+                SCROLL_GESTURE_TIMEOUT_MS)
             {
-                Serial.println("Scroll FORWARD");
-                scrollForwardStep();
-                scrollMovement -= SCROLL_STEP_DISTANCE;
-                scrollDirection = 1;
-            }
-
-            while (scrollMovement <= -SCROLL_STEP_DISTANCE)
-            {
-                Serial.println("Scroll BACKWARD");
-                scrollBackwardStep();
-                scrollMovement += SCROLL_STEP_DISTANCE;
-                scrollDirection = -1;
-            }
-
-            if (scrollNow - lastScrollMotionAt >= SCROLL_RELEASE_MS)
-            {
-                Serial.println("Scroll gesture ended");
                 scrollTracking = false;
                 scrollSide = 0;
                 scrollMovement = 0.0f;
                 scrollDirection = 0;
-                leftAnchorValid = false;
-                rightAnchorValid = false;
-                scrollRearmAt = scrollNow + SCROLL_REARM_MS;
             }
         }
-        else
+
+        while (scrollMovement >= SCROLL_STEP_DISTANCE)
         {
-            Serial.println("Scroll tracking ended");
-            scrollTracking = false;
-            scrollSide = 0;
-            scrollMovement = 0.0f;
-            scrollDirection = 0;
-            leftAnchorValid = false;
-            rightAnchorValid = false;
-            scrollRearmAt = scrollNow + SCROLL_REARM_MS;
+            scrollForwardStep();
+            scrollMovement -= SCROLL_STEP_DISTANCE;
         }
+
+        while (scrollMovement <= -SCROLL_STEP_DISTANCE)
+        {
+            scrollBackwardStep();
+            scrollMovement += SCROLL_STEP_DISTANCE;
+        }
+
+        // Update only after both columns have been compared with the same
+        // previous sample.
+        previousTouchReading = reading;
     }
 
     static bool lastRawButton = HIGH;
